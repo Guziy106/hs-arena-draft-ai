@@ -35,7 +35,7 @@
 ### 启动步骤
 1. 下载或克隆本仓库：
    ```bash
-   git clone https://github.com/<你的用户名>/hs-arena-draft-ai.git
+   git clone https://github.com/Guziy106/hs-arena-draft-ai.git
    ```
 2. **双击 `start.bat`**（首次运行会自动安装 `numpy`，约 5 秒钟，之后自动弹出透明小悬浮窗）。
 3. 打开《炉石传说》，进入**地下竞技场 / 普通竞技场**选牌界面，悬浮窗会自动切换显示 3 张候选牌推荐！
