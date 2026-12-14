@@ -7,6 +7,7 @@ from typing import Any
 
 from app.draft_advisor import (
     CandidateAdvice,
+    CutAdvice,
     DraftAdvice,
     HeroOptionAdvice,
     LiveDraftAdvisor,
@@ -19,6 +20,7 @@ BG_CARD = "#1A1F2E"
 BG_CARD_BEST = "#1E2D24"
 BORDER_NORMAL = "#2E364D"
 BORDER_BEST = "#3ED598"
+BORDER_WARN = "#F59E0B"
 
 FG_PRIMARY = "#F3F6FC"
 FG_SECONDARY = "#9AA5B8"
@@ -475,11 +477,128 @@ class DraftOverlayWindow:
                 self._render_draft_advice(advice, mode_text, record_text)
                 return
 
+        # 地下模式重抓删牌阶段：无 3 选 1 候选且当前卡组超过 30 张
+        deck_cards = snap.get("deck_cards") or []
+        if len(deck_cards) > 30 and self.advisor.has_cut_model:
+            wins = snap.get("wins")
+            losses = snap.get("losses")
+            record_text = (
+                f"({wins}胜{losses}负)"
+                if (wins is not None and losses is not None and wins >= 0 and losses >= 0)
+                else ""
+            )
+            num_cuts = len(deck_cards) - 30
+            cut_advice = self.advisor.advise_cuts(
+                hero_class=snap.get("hero_card_id"),
+                deck_cards=deck_cards,
+                num_cuts=num_cuts,
+            )
+            if cut_advice is not None:
+                self._render_cut_advice(cut_advice, mode_text, record_text)
+                return
+
         self._show_message(
             f"{mode_text}  |  已进入竞技场界面",
             "正在等待 3 选 1 候选牌加载...",
             dot_color=FG_ACCENT,
         )
+
+    def _render_cut_advice(
+        self,
+        advice: CutAdvice,
+        mode_text: str,
+        record_text: str,
+    ) -> None:
+        """地下模式重抓删牌阶段：渲染轻量「建议删牌 Top-K」面板。"""
+        self.status_dot.configure(fg=FG_WARN)
+        self.title_label.configure(
+            text=(
+                f"{mode_text}·删牌  |  {advice.hero_class_zh}  |  "
+                f"当前 {advice.deck_size} 张 → 建议删 {advice.num_cuts} 张  {record_text}"
+            )
+        )
+        self.route_badge.configure(text="[CutHead-v1]", fg=FG_WARN)
+
+        self._clear_cards()
+        self.banner_label.configure(
+            text=f"✂ 重抓删牌建议：按模型推荐删除分降序标出 Top-{min(5, advice.num_cuts)} 张最优先移除单卡"
+        )
+        self.banner_label.pack(fill=tk.X, pady=(0, 6), before=self.cards_frame)
+
+        show_cards = advice.top_cuts[:5]
+        for col, item in enumerate(show_cards):
+            self.cards_frame.columnconfigure(col, weight=1, uniform="cut")
+            bg = "#2A1B1E" if col < 3 else BG_CARD
+            border = "#EF4444" if col < 3 else BORDER_WARN
+            card = tk.Frame(
+                self.cards_frame,
+                bg=bg,
+                highlightbackground=border,
+                highlightthickness=2 if col < 3 else 1,
+                padx=8,
+                pady=7,
+            )
+            card.grid(row=0, column=col, sticky="nsew", padx=4, pady=2)
+
+            top_row = tk.Frame(card, bg=bg)
+            top_row.pack(fill=tk.X)
+            tk.Label(
+                top_row,
+                text=f"✂ 删 #{item.rank}",
+                bg=bg,
+                fg="#F87171" if col < 3 else FG_WARN,
+                font=("Microsoft YaHei UI", 8, "bold"),
+            ).pack(side=tk.LEFT)
+            tk.Label(
+                top_row,
+                text=f"{item.cost}费",
+                bg="#263047",
+                fg=FG_BLUE,
+                font=("Microsoft YaHei UI", 8, "bold"),
+                padx=4,
+            ).pack(side=tk.RIGHT)
+
+            dup_tag = f" (×{item.copy_count})" if item.copy_count >= 2 else ""
+            tk.Label(
+                card,
+                text=f"{item.name_zh}{dup_tag}",
+                bg=bg,
+                fg=FG_PRIMARY,
+                font=("Microsoft YaHei UI", 10, "bold"),
+                anchor="w",
+                wraplength=120,
+                justify=tk.LEFT,
+            ).pack(fill=tk.X, pady=(4, 2))
+
+            tk.Label(
+                card,
+                text=f"删率 {item.cut_prob * 100:4.1f}%",
+                bg=bg,
+                fg="#F87171" if col < 3 else FG_WARN,
+                font=("Consolas", 12, "bold"),
+                anchor="w",
+            ).pack(fill=tk.X)
+
+            if item.fs_wr_delta is not None:
+                sign = "+" if item.fs_wr_delta >= 0 else ""
+                fs_txt = f"FS差 {sign}{item.fs_wr_delta * 100:.2f}%"
+            else:
+                fs_txt = "FS: 暂无"
+            tk.Label(
+                card,
+                text=fs_txt,
+                bg=bg,
+                fg=FG_MUTED,
+                font=("Microsoft YaHei UI", 8),
+                anchor="w",
+            ).pack(fill=tk.X, pady=(2, 0))
+
+        curve_parts = [f"{lbl}费:{cnt}" for lbl, cnt in zip(CURVE_LABELS, advice.mana_curve)]
+        self.footer_label.configure(
+            text="当前池曲线  " + "  ".join(curve_parts),
+            fg=FG_SECONDARY,
+        )
+        self._auto_resize()
 
     def _poll_loop(self) -> None:
         if self.mock_snapshot is not None:

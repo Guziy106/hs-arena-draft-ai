@@ -11,4 +11,16 @@ if not %errorlevel%==0 (
     exit /b 1
 )
 
-"%PY_CMD%" -X utf8 "run.py" --mock
+echo.
+echo === HS Arena Draft AI Demo ===
+echo   [1] 3-choose-1 + Legendary Package Demo (Death Knight)
+echo   [2] Underground 35-cut-5 Redraft Cut Demo (Death Knight 12-1)
+echo.
+set "DEMO_CHOICE=1"
+set /p "DEMO_CHOICE=Select demo [1/2, default 1]: "
+
+if "%DEMO_CHOICE%"=="2" (
+    "%PY_CMD%" -X utf8 "run.py" --mock-cut
+) else (
+    "%PY_CMD%" -X utf8 "run.py" --mock
+)

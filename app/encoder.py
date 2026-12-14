@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from dataclasses import dataclass
 from typing import Sequence
 
@@ -341,4 +342,254 @@ class DraftFeatureEncoder:
             cand_block_b=cand_block_b,
             cand_inter=cand_inter,
             legal_mask=lmask,
+        )
+
+
+MAX_CUT_POOL_LEN = 45
+CUT_EXTRA_DIM = 14
+
+
+@dataclass
+class EncodedCutPool:
+    global_ctx: np.ndarray
+    card_idx: np.ndarray
+    card_static: np.ndarray
+    card_block_b: np.ndarray
+    card_inter: np.ndarray
+    card_extra: np.ndarray
+    pool_mask: np.ndarray
+    pool_len: int
+    num_cuts: int
+
+
+def _average_rank_pct(values: np.ndarray) -> np.ndarray:
+    """置换不变的升序平均秩百分位（范围 [0, 1]，同值严格获得相同百分位）。"""
+    n = len(values)
+    if n <= 1:
+        return np.zeros(n, dtype=np.float32)
+    order = np.argsort(values, kind="mergesort")
+    ranks = np.empty(n, dtype=np.float64)
+    sorted_vals = values[order]
+    i = 0
+    while i < n:
+        j = i + 1
+        while j < n and abs(float(sorted_vals[j]) - float(sorted_vals[i])) <= 1e-12:
+            j += 1
+        avg_r = 0.5 * (i + j - 1)
+        ranks[order[i:j]] = avg_r
+        i = j
+    return (ranks / float(n - 1)).astype(np.float32)
+
+
+class CutFeatureEncoder:
+    """复用 DraftFeatureEncoder 预计算表的待删卡池编码器（纯 NumPy，零破坏原 3 选 1）。"""
+
+    def __init__(self, base_encoder: DraftFeatureEncoder) -> None:
+        self.base = base_encoder
+
+    def encode_pool(
+        self,
+        hero_class: str,
+        pool_card_ids: Sequence[str],
+        num_cuts: int = 5,
+    ) -> EncodedCutPool:
+        cls = hero_class.upper()
+        b_table = self.base._block_b_tables.get(cls, self.base._block_b_tables["ALL"])
+        w_table = self.base._purity_tables.get(cls, self.base._purity_tables["ALL"])
+
+        pool_list = list(pool_card_ids[:MAX_CUT_POOL_LEN])
+        n = len(pool_list)
+
+        card_idx = np.zeros(MAX_CUT_POOL_LEN, dtype=np.int64)
+        card_static = np.zeros((MAX_CUT_POOL_LEN, BLOCK_A_STATIC_DIM), dtype=np.float32)
+        card_block_b = np.zeros((MAX_CUT_POOL_LEN, BLOCK_B_DIM), dtype=np.float32)
+        card_inter = np.zeros((MAX_CUT_POOL_LEN, CAND_INTER_DIM), dtype=np.float32)
+        card_extra = np.zeros((MAX_CUT_POOL_LEN, CUT_EXTRA_DIM), dtype=np.float32)
+        pool_mask = np.zeros(MAX_CUT_POOL_LEN, dtype=bool)
+
+        hard_curve = np.zeros(NUM_CURVE_BUCKETS, dtype=np.float32)
+        soft_curve = np.zeros(NUM_CURVE_BUCKETS, dtype=np.float32)
+
+        max_blood = 0
+        max_frost = 0
+        max_unholy = 0
+        old_god_count = 0
+
+        race_counts: dict[str, int] = {}
+        school_counts: dict[str, int] = {}
+        n_minions = 0
+        n_spells = 0
+        n_weapons = 0
+        n_deathrattle = 0
+        n_battlecry = 0
+        n_exc_forge = 0
+
+        copy_counts = Counter(pool_list)
+        metas = []
+
+        for i, cid in enumerate(pool_list):
+            cidx = self.base._lookup_card_idx(cid)
+            card_idx[i] = cidx
+            card_static[i] = self.base._static_table[cidx]
+            card_block_b[i, :BLOCK_B_BASE_DIM] = b_table[cidx]
+            pool_mask[i] = True
+
+            meta = self.base.synergy_dict.get(cid)
+            metas.append(meta)
+            if meta is not None:
+                cb = _curve_bucket_7(meta.mana_cost)
+                hard_curve[cb] += 1.0
+                soft_curve[cb] += float(w_table[cidx])
+
+                if cls == "DEATHKNIGHT":
+                    max_blood = max(max_blood, meta.blood_runes)
+                    max_frost = max(max_frost, meta.frost_runes)
+                    max_unholy = max(max_unholy, meta.unholy_runes)
+                if meta.is_old_god:
+                    old_god_count += 1
+
+                if meta.card_type == "MINION":
+                    n_minions += 1
+                elif meta.card_type == "SPELL":
+                    n_spells += 1
+                elif meta.card_type == "WEAPON":
+                    n_weapons += 1
+
+                for r in meta.races:
+                    race_counts[r] = race_counts.get(r, 0) + 1
+                if meta.spell_school:
+                    school_counts[meta.spell_school] = school_counts.get(meta.spell_school, 0) + 1
+                if "DEATHRATTLE" in meta.mechanics:
+                    n_deathrattle += 1
+                if "BATTLECRY" in meta.mechanics:
+                    n_battlecry += 1
+                if ("EXCAVATE" in meta.mechanics) or ("FORGE" in meta.mechanics):
+                    n_exc_forge += 1
+
+        global_ctx = np.zeros(GLOBAL_CTX_DIM, dtype=np.float32)
+        cls_idx = CLASS_TO_IDX.get(cls)
+        if cls_idx is not None:
+            global_ctx[cls_idx] = 1.0
+        off = len(ALL_ARENA_CLASSES)
+        global_ctx[off] = 1.0
+        global_ctx[off + 1] = 0.0
+        global_ctx[off + 2] = max_blood / 3.0
+        global_ctx[off + 3] = max_frost / 3.0
+        global_ctx[off + 4] = max_unholy / 3.0
+        global_ctx[off + 5] = 1.0 if old_god_count >= 1 else 0.0
+        off += 6
+        global_ctx[off : off + NUM_CURVE_BUCKETS] = np.clip(hard_curve / 10.0, 0.0, 1.5)
+        global_ctx[off + NUM_CURVE_BUCKETS : off + NUM_CURVE_BUCKETS * 2] = np.clip(
+            soft_curve / 10.0, 0.0, 1.5
+        )
+
+        if n > 0:
+            d_wr = card_block_b[:n, 1]
+            dr_wr = card_block_b[:n, 2]
+            pr = card_block_b[:n, 3]
+            oc_d = card_block_b[:n, 8]
+
+            mean_d_wr = float(d_wr.mean())
+            std_d_wr = float(d_wr.std()) + 1e-5
+            mean_dr_wr = float(dr_wr.mean())
+            std_dr_wr = float(dr_wr.std()) + 1e-5
+            mean_pr = float(pr.mean())
+            mean_oc = float(oc_d.mean())
+
+            d_wr_rank = _average_rank_pct(d_wr)
+            dr_wr_rank = _average_rank_pct(dr_wr)
+
+            sorted_wr = np.sort(d_wr)
+            k_idx = min(max(num_cuts - 1, 0), n - 1)
+            kth_wr = float(sorted_wr[k_idx])
+        else:
+            mean_d_wr = mean_dr_wr = mean_pr = mean_oc = kth_wr = 0.0
+            std_d_wr = std_dr_wr = 1.0
+            d_wr_rank = np.zeros(0, dtype=np.float32)
+            dr_wr_rank = np.zeros(0, dtype=np.float32)
+
+        deck_denom = float(max(1, n))
+        deck_ratios = (
+            n_minions / deck_denom,
+            n_spells / deck_denom,
+            n_weapons / deck_denom,
+            n_deathrattle / deck_denom,
+            n_battlecry / deck_denom,
+            n_exc_forge / deck_denom,
+        )
+
+        synergy_cache: dict[str, tuple[int, int, int, bool]] = {}
+        for i, cid in enumerate(pool_list):
+            cidx = int(card_idx[i])
+            meta = metas[i]
+
+            card_block_b[i, 12] = float(card_block_b[i, 1] - mean_d_wr)
+            card_block_b[i, 13] = float(card_block_b[i, 2] - mean_dr_wr)
+            card_block_b[i, 14] = float(card_block_b[i, 3] - mean_pr)
+            card_block_b[i, 15] = float(card_block_b[i, 8] - mean_oc)
+
+            same_bucket_hard_excl = 0.0
+            same_bucket_soft_excl = 0.0
+            if meta is not None:
+                cb = _curve_bucket_7(meta.mana_cost)
+                same_bucket_hard_excl = max(0.0, float(hard_curve[cb]) - 1.0)
+                same_bucket_soft_excl = max(0.0, float(soft_curve[cb]) - float(w_table[cidx]))
+                card_inter[i, 0] = min(same_bucket_hard_excl / 10.0, 1.5)
+                card_inter[i, 1] = min(same_bucket_soft_excl / 10.0, 1.5)
+
+                if cid not in synergy_cache:
+                    others = pool_list[:i] + pool_list[i + 1 :]
+                    synergy_cache[cid] = self.base.synergy_dict.compute_deck_synergy(cid, others)
+                fwd, rev, mut, is_cov = synergy_cache[cid]
+                card_inter[i, 2] = min(fwd, 10) / 10.0
+                card_inter[i, 3] = min(rev, 10) / 10.0
+                card_inter[i, 4] = 1.0 if fwd > 0 else 0.0
+                card_inter[i, 5] = 1.0 if rev > 0 else 0.0
+                card_inter[i, 6] = min(mut, 10) / 10.0
+                card_inter[i, 7] = 1.0 if is_cov else 0.0
+
+                same_race = 0
+                if meta.races:
+                    if "ALL" in meta.races:
+                        same_race = max(0, sum(race_counts.values()) - len(meta.races))
+                    else:
+                        same_race = max(
+                            0,
+                            sum(race_counts.get(r, 0) for r in meta.races)
+                            + race_counts.get("ALL", 0)
+                            - len(meta.races),
+                        )
+                same_school = (
+                    max(0, school_counts.get(meta.spell_school, 0) - 1) if meta.spell_school else 0
+                )
+                card_inter[i, 8] = min(same_race, 10) / 10.0
+                card_inter[i, 9] = min(same_school, 10) / 10.0
+            card_inter[i, 10:16] = deck_ratios
+
+            copies = copy_counts[cid]
+            card_extra[i, 0] = float(card_block_b[i, 1])
+            card_extra[i, 1] = float(card_block_b[i, 2])
+            card_extra[i, 2] = float((card_block_b[i, 1] - mean_d_wr) / std_d_wr)
+            card_extra[i, 3] = float((card_block_b[i, 2] - mean_dr_wr) / std_dr_wr)
+            card_extra[i, 4] = float(d_wr_rank[i])
+            card_extra[i, 5] = float(dr_wr_rank[i])
+            card_extra[i, 6] = float(card_block_b[i, 1] - kth_wr)
+            card_extra[i, 7] = float(card_block_b[i, 0])
+            card_extra[i, 8] = min(float(copies), 4.0) / 4.0
+            card_extra[i, 9] = 1.0 if copies >= 2 else 0.0
+            card_extra[i, 10] = min(same_bucket_hard_excl / 10.0, 1.5)
+            card_extra[i, 11] = min(same_bucket_soft_excl / 10.0, 1.5)
+            card_extra[i, 12] = float(num_cuts) / 10.0
+            card_extra[i, 13] = float(n) / 40.0
+
+        return EncodedCutPool(
+            global_ctx=global_ctx,
+            card_idx=card_idx,
+            card_static=card_static,
+            card_block_b=card_block_b,
+            card_inter=card_inter,
+            card_extra=card_extra,
+            pool_mask=pool_mask,
+            pool_len=n,
+            num_cuts=num_cuts,
         )

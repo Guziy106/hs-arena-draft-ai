@@ -9,9 +9,9 @@ from typing import Any, Sequence
 import numpy as np
 
 from app.card_display import CLASS_ZH_NAMES, CardDisplayStore
-from app.encoder import DraftFeatureEncoder
+from app.encoder import CutFeatureEncoder, DraftFeatureEncoder
 from app.firestone_compact import CompactFirestoneStore
-from app.model_numpy import NumpyDraftPolicyNet
+from app.model_numpy import NumpyCutHead, NumpyDraftPolicyNet
 from app.synergy_compact import ArenaSynergyDict, CardTextEmbeddingTable
 
 RL_PRIMARY_CLASSES: frozenset[str] = frozenset(
@@ -55,6 +55,32 @@ class HeroOptionAdvice:
 
 
 @dataclass
+class CutCardAdvice:
+    rank: int  # 1-based，1=最建议删除
+    card_id: str
+    name_zh: str
+    cost: int
+    rarity: str
+    cut_logit: float
+    cut_prob: float
+    fs_winrate: float | None
+    fs_wr_delta: float | None
+    copy_count: int = 1
+    is_recommended_cut: bool = False
+
+
+@dataclass
+class CutAdvice:
+    hero_class: str
+    hero_class_zh: str
+    deck_size: int
+    num_cuts: int
+    ranked_cards: list[CutCardAdvice]
+    top_cuts: list[CutCardAdvice]
+    mana_curve: list[int]
+
+
+@dataclass
 class DraftAdvice:
     hero_class: str
     hero_class_zh: str
@@ -91,13 +117,20 @@ class LiveDraftAdvisor:
             prior_store=self.prior_store,
             synergy_dict=self.synergy_dict,
         )
+        self.cut_encoder = CutFeatureEncoder(self.encoder)
         self.rl_model = NumpyDraftPolicyNet.load(
             root / "models" / "draft_v1_rl_best.npz", self.emb_table.embeddings
         )
         self.bc_model = NumpyDraftPolicyNet.load(
             root / "models" / "draft_v1_bc.npz", self.emb_table.embeddings
         )
+        cut_npz = root / "models" / "draft_v1_cut_head.npz"
+        self.cut_head: NumpyCutHead | None = NumpyCutHead.load(cut_npz) if cut_npz.exists() else None
         self.class_winrates = dict(self.prior_store.class_winrates)
+
+    @property
+    def has_cut_model(self) -> bool:
+        return self.cut_head is not None
 
     def advise_heroes(self, hero_card_ids: Sequence[str]) -> list[HeroOptionAdvice]:
         items: list[HeroOptionAdvice] = []
@@ -249,5 +282,90 @@ class LiveDraftAdvisor:
             is_top6_class=(hero_class in TOP6_CLASSES),
             has_disagreement=(rl_best != bc_best),
             candidates=candidates,
+            mana_curve=curve,
+        )
+
+    def advise_cuts(
+        self,
+        hero_class: str | None,
+        deck_cards: Sequence[str],
+        num_cuts: int = 5,
+    ) -> CutAdvice | None:
+        """地下模式重抓删牌阶段纯 NumPy 推理：返回全套按删牌分降序建议及 Top-K 删牌推荐。"""
+        if self.cut_head is None or not deck_cards:
+            return None
+
+        raw_cls = (hero_class or "").strip().upper()
+        if raw_cls in CLASS_ZH_NAMES:
+            resolved_cls = raw_cls
+        else:
+            resolved_cls = self.card_store.resolve_hero_class(hero_class) or "DEATHKNIGHT"
+        hero_class_zh = CLASS_ZH_NAMES.get(resolved_cls, resolved_cls)
+
+        deck_list = [str(c).strip() for c in deck_cards if str(c).strip()]
+        n = len(deck_list)
+        if n == 0:
+            return None
+        k = max(1, min(int(num_cuts), n))
+
+        enc = self.cut_encoder.encode_pool(
+            hero_class=resolved_cls,
+            pool_card_ids=deck_list,
+            num_cuts=k,
+        )
+        logits_all = self.cut_head.forward_single(
+            self.bc_model,
+            global_ctx=enc.global_ctx,
+            card_idx=enc.card_idx,
+            card_static=enc.card_static,
+            card_block_b=enc.card_block_b,
+            card_inter=enc.card_inter,
+            card_extra=enc.card_extra,
+            pool_mask=enc.pool_mask,
+        )
+        logits = logits_all[:n]
+        probs = 1.0 / (1.0 + np.exp(-np.clip(logits, -30.0, 30.0)))
+
+        order = np.argsort(-logits, kind="mergesort")
+        copy_counts: dict[str, int] = {}
+        for cid in deck_list:
+            copy_counts[cid] = copy_counts.get(cid, 0) + 1
+
+        ranked: list[CutCardAdvice] = []
+        for rank_idx, orig_idx in enumerate(order, start=1):
+            cid = deck_list[int(orig_idx)]
+            info = self.card_store.get_card(cid)
+            stat = self.prior_store.get(cid, resolved_cls)
+            fs_wr = stat.deck_winrate if stat is not None else None
+            fs_delta = stat.winrate_impact if stat is not None else None
+            ranked.append(
+                CutCardAdvice(
+                    rank=rank_idx,
+                    card_id=cid,
+                    name_zh=info.name_zh,
+                    cost=info.cost,
+                    rarity=info.rarity,
+                    cut_logit=float(logits[int(orig_idx)]),
+                    cut_prob=float(probs[int(orig_idx)]),
+                    fs_winrate=fs_wr,
+                    fs_wr_delta=fs_delta,
+                    copy_count=copy_counts[cid],
+                    is_recommended_cut=(rank_idx <= k),
+                )
+            )
+
+        curve = [0] * 7
+        for cid in deck_list:
+            c = self.card_store.get_card(cid).cost
+            b = 0 if c <= 1 else (6 if c >= 7 else c - 1)
+            curve[b] += 1
+
+        return CutAdvice(
+            hero_class=resolved_cls,
+            hero_class_zh=hero_class_zh,
+            deck_size=n,
+            num_cuts=k,
+            ranked_cards=ranked,
+            top_cuts=ranked[:k],
             mana_curve=curve,
         )

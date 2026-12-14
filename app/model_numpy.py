@@ -216,3 +216,102 @@ class NumpyDraftPolicyNet:
         vh = _gelu(vh)
         val = float(_linear(vh, self.w["value_head.2.weight"], self.w["value_head.2.bias"]).item())
         return logits.astype(np.float32), val
+
+    def encode_pool_tokens(
+        self,
+        *,
+        global_ctx: np.ndarray,  # [31]
+        card_idx: np.ndarray,  # [L]
+        card_static: np.ndarray,  # [L, 62]
+        card_block_b: np.ndarray,  # [L, 16]
+        card_inter: np.ndarray,  # [L, 16]
+        pool_mask: np.ndarray,  # [L] bool (True=有效)
+    ) -> tuple[np.ndarray, np.ndarray]:
+        """复用冻结 BC 主干将 [CLS, pool_0..L-1] 送入 Set-Transformer，返回 (cls_out [D], card_out [L, D])。"""
+        role_w = self.w["role_embedding.weight"]
+        tn_w = self.w["token_norm.weight"]
+        tn_b = self.w["token_norm.bias"]
+
+        cls_h = _linear(
+            global_ctx[None, :],
+            self.w["global_cls_proj.0.weight"],
+            self.w["global_cls_proj.0.bias"],
+        )
+        cls_h = _layer_norm(
+            cls_h,
+            self.w["global_cls_proj.1.weight"],
+            self.w["global_cls_proj.1.bias"],
+        )
+        cls_h = _gelu(cls_h)
+        cls_tok = _layer_norm(cls_h + role_w[0:1], tn_w, tn_b)
+
+        c_a = self._encode_block_a(card_idx, card_static)
+        c_b = self._proj_mlp(card_block_b, "block_b_proj")
+        c_i = self._proj_mlp(card_inter, "cand_inter_proj")
+        c_tok = _layer_norm(c_a + c_b + c_i + role_w[2:3], tn_w, tn_b)
+
+        seq = np.concatenate([cls_tok, c_tok], axis=0)  # [1 + L, D]
+        pad_mask = np.concatenate(
+            [np.zeros((1,), dtype=bool), ~pool_mask.astype(bool)],
+            axis=0,
+        )
+
+        out = seq
+        for layer_idx in range(self.n_layers):
+            out = self._transformer_layer(out, pad_mask, layer_idx)
+
+        return out[0].astype(np.float32), out[1:].astype(np.float32)
+
+
+class NumpyCutHead:
+    """纯 NumPy 实现的轻量逐卡删牌头（CutHead），复用冻结 BC 主干零额外内存。"""
+
+    def __init__(self, weights: dict[str, np.ndarray], config: dict[str, Any]) -> None:
+        self.w = weights
+        self.cfg = config
+        self.use_cls_context = bool(config.get("use_cls_context", True))
+        self.use_extra_features = bool(config.get("use_extra_features", True))
+
+    @classmethod
+    def load(cls, npz_path: str | Path) -> "NumpyCutHead":
+        data = np.load(str(npz_path), allow_pickle=False)
+        cfg = json.loads(str(data["__head_config_json__"].item()))
+        weights = {k: data[k].astype(np.float32) for k in data.files if k != "__head_config_json__"}
+        return cls(weights=weights, config=cfg)
+
+    def forward_single(
+        self,
+        backbone: NumpyDraftPolicyNet,
+        *,
+        global_ctx: np.ndarray,  # [31]
+        card_idx: np.ndarray,  # [L]
+        card_static: np.ndarray,  # [L, 62]
+        card_block_b: np.ndarray,  # [L, 16]
+        card_inter: np.ndarray,  # [L, 16]
+        card_extra: np.ndarray,  # [L, 14]
+        pool_mask: np.ndarray,  # [L] bool
+    ) -> np.ndarray:
+        """返回每张卡的 cut_logits [L]（值越大越建议删除，padding 位置为 -1e9）。"""
+        cls_out, card_out = backbone.encode_pool_tokens(
+            global_ctx=global_ctx,
+            card_idx=card_idx,
+            card_static=card_static,
+            card_block_b=card_block_b,
+            card_inter=card_inter,
+            pool_mask=pool_mask,
+        )
+        parts = [card_out]
+        if self.use_cls_context:
+            cls_rep = np.broadcast_to(cls_out[None, :], card_out.shape)
+            parts.append(cls_rep)
+        if self.use_extra_features:
+            parts.append(card_extra.astype(np.float32))
+        feats = np.concatenate(parts, axis=-1)
+
+        # Linear -> LayerNorm -> GELU -> (Dropout eval no-op) -> Linear
+        h = _linear(feats, self.w["0.weight"], self.w["0.bias"])
+        h = _layer_norm(h, self.w["1.weight"], self.w["1.bias"])
+        h = _gelu(h)
+        logits = _linear(h, self.w["4.weight"], self.w["4.bias"]).squeeze(-1)
+        logits = np.where(pool_mask.astype(bool), logits, -1e9)
+        return logits.astype(np.float32)

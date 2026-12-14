@@ -31,16 +31,47 @@ MOCK_DK_SNAPSHOT = {
     "deck_cards": [],
 }
 
+# 真实 12 胜 1 败地下模式死骑「35 删 5」离线演示快照
+MOCK_CUT_35_SNAPSHOT = {
+    "status": "ok",
+    "pid": 9999,
+    "scene_mode": "DRAFT",
+    "game_type": "GT_UNDERGROUND_ARENA",
+    "draft_mode": "REDRAFTING",
+    "draft_step": "DRAFT_STEP_COMPLETE",
+    "hero_card_id": "HERO_11",
+    "wins": 12,
+    "losses": 1,
+    "deck_size": 35,
+    "deck_cards": [
+        "BE_284", "BE_298", "BE_325", "CORE_EDR_002", "CORE_RLK_712",
+        "CORE_SW_066", "CORE_SW_072", "DEEP_016", "DEEP_017", "END_004",
+        "END_004", "END_004", "END_005", "END_005", "END_005",
+        "ETC_424", "RLK_708", "TIME_614", "VAC_304", "VAC_426",
+        "VAC_429", "VAC_436", "VAC_436", "VAC_445", "VAC_514",
+        "VAC_514", "WORK_010", "WW_354", "WW_383", "WW_434",
+        "CORE_RLK_116", "DEEP_016", "DEEP_005", "CORE_RLK_116", "WW_324",
+    ],
+}
+
 
 def main() -> None:
     parser = argparse.ArgumentParser(description="HS Arena Draft AI 独立选牌悬浮窗")
     parser.add_argument("--interval-ms", type=int, default=300, help="探针轮询间隔（毫秒）")
     parser.add_argument("--alpha", type=float, default=0.92, help="悬浮窗透明度（0.4~1.0）")
-    parser.add_argument("--mock", action="store_true", help="离线演示模式（不连炉石直接预览界面）")
+    parser.add_argument("--mock", action="store_true", help="离线演示模式：3 选 1 传说首抓包")
+    parser.add_argument("--mock-cut", action="store_true", help="离线演示模式：地下模式 35 删 5")
     args = parser.parse_args()
 
     advisor = LiveDraftAdvisor(base_dir=BASE_DIR)
-    if args.mock:
+    if args.mock_cut:
+        win = DraftOverlayWindow(
+            advisor=advisor,
+            probe=None,
+            alpha=args.alpha,
+            mock_snapshot=MOCK_CUT_35_SNAPSHOT,
+        )
+    elif args.mock:
         win = DraftOverlayWindow(
             advisor=advisor,
             probe=None,
