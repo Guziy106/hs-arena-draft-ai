@@ -1,0 +1,19 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net8.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <LangVersion>latest</LangVersion>
+    <Nullable>disable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <NoWarn>$(NoWarn);CS0168;CS0169;CS0219;CS0414;CS0618;CS0649;CS0659;CS1998;CS8632</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <Compile Include="..\..\external\unity-spy\UnitySpy\**\*.cs"
+             Exclude="..\..\external\unity-spy\UnitySpy\Properties\AssemblyInfo.cs;..\..\external\unity-spy\UnitySpy\Crawler\**\*.cs;..\..\external\unity-spy\UnitySpy\obj\**\*.cs;..\..\external\unity-spy\UnitySpy\bin\**\*.cs" />
+    <Compile Include="..\..\external\unity-spy\UnitySpy.HearthstoneLib\**\*.cs"
+             Exclude="..\..\external\unity-spy\UnitySpy.HearthstoneLib\Properties\AssemblyInfo.cs;..\..\external\unity-spy\UnitySpy.HearthstoneLib\obj\**\*.cs;..\..\external\unity-spy\UnitySpy.HearthstoneLib\bin\**\*.cs" />
+  </ItemGroup>
+</Project>

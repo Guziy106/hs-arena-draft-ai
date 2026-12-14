@@ -1,0 +1,21 @@
+﻿# 敏感配置与密钥
+.env
+*.key
+*.pem
+*secret*
+*token*
+*password*
+config_local.*
+
+# Python 与虚拟环境缓存
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# 日志与本地数据库/临时数据
+*.log
+*.db
+*.sqlite3
+logs/
+temp/
