@@ -9,15 +9,14 @@ from typing import Any, Sequence
 import numpy as np
 
 from app.card_display import CLASS_ZH_NAMES, CardDisplayStore
-from app.encoder import CutFeatureEncoder, DraftFeatureEncoder
+from app.encoder import MAX_DRAFTED_LEN, CutFeatureEncoder, DraftFeatureEncoder
 from app.firestone_compact import CompactFirestoneStore
 from app.model_numpy import NumpyCutHead, NumpyDraftPolicyNet
 from app.synergy_compact import ArenaSynergyDict, CardTextEmbeddingTable
 
-RL_PRIMARY_CLASSES: frozenset[str] = frozenset(
-    {"DEATHKNIGHT", "HUNTER", "SHAMAN", "WARLOCK", "WARRIOR"}
+TOP6_CLASSES: frozenset[str] = frozenset(
+    {"DEATHKNIGHT", "HUNTER", "PALADIN", "SHAMAN", "WARLOCK", "WARRIOR"}
 )
-TOP6_CLASSES: frozenset[str] = RL_PRIMARY_CLASSES | {"PALADIN"}
 
 
 @dataclass
@@ -119,12 +118,12 @@ class LiveDraftAdvisor:
         )
         self.cut_encoder = CutFeatureEncoder(self.encoder)
         self.rl_model = NumpyDraftPolicyNet.load(
-            root / "models" / "draft_v1_rl_best.npz", self.emb_table.embeddings
+            root / "models" / "draft_v2_rl_best_pareto.npz", self.emb_table.embeddings
         )
         self.bc_model = NumpyDraftPolicyNet.load(
-            root / "models" / "draft_v1_bc.npz", self.emb_table.embeddings
+            root / "models" / "draft_v2_bc.npz", self.emb_table.embeddings
         )
-        cut_npz = root / "models" / "draft_v1_cut_head.npz"
+        cut_npz = root / "models" / "draft_v2_cut_head.npz"
         self.cut_head: NumpyCutHead | None = NumpyCutHead.load(cut_npz) if cut_npz.exists() else None
         self.class_winrates = dict(self.prior_store.class_winrates)
 
@@ -169,8 +168,14 @@ class LiveDraftAdvisor:
         hero_class_zh = CLASS_ZH_NAMES.get(hero_class, hero_class)
 
         cand_ids = [str(opt.get("card_id", "")) for opt in card_options[:3]]
+        cand_pkg_cards: list[list[str]] = [
+            [str(pid) for pid in (opt.get("package_card_ids") or []) if str(pid).strip()]
+            for opt in card_options[:3]
+        ]
         while len(cand_ids) < 3:
             cand_ids.append("")
+            cand_pkg_cards.append([])
+        has_pkg_cards = any(len(p) > 0 for p in cand_pkg_cards)
 
         deck_list = list(deck_cards)
         pick_index = min(29, len(deck_list))
@@ -178,8 +183,9 @@ class LiveDraftAdvisor:
         enc = self.encoder.encode_step(
             hero_class=hero_class,
             pick_index=pick_index,
-            drafted_card_ids=deck_list[:29],
+            drafted_card_ids=deck_list[:MAX_DRAFTED_LEN],
             candidate_ids=cand_ids,
+            candidate_pkg_cards=cand_pkg_cards if has_pkg_cards else None,
         )
 
         rl_logits, _ = self.rl_model.forward_single(
@@ -193,6 +199,10 @@ class LiveDraftAdvisor:
             cand_block_b=enc.cand_block_b,
             cand_inter=enc.cand_inter,
             legal_mask=enc.legal_mask,
+            cand_pkg_card_idx=enc.cand_pkg_card_idx,
+            cand_pkg_static=enc.cand_pkg_static,
+            cand_pkg_block_b=enc.cand_pkg_block_b,
+            cand_pkg_mask=enc.cand_pkg_mask,
         )
         bc_logits, _ = self.bc_model.forward_single(
             global_ctx=enc.global_ctx,
@@ -205,24 +215,32 @@ class LiveDraftAdvisor:
             cand_block_b=enc.cand_block_b,
             cand_inter=enc.cand_inter,
             legal_mask=enc.legal_mask,
+            cand_pkg_card_idx=enc.cand_pkg_card_idx,
+            cand_pkg_static=enc.cand_pkg_static,
+            cand_pkg_block_b=enc.cand_pkg_block_b,
+            cand_pkg_mask=enc.cand_pkg_mask,
         )
 
         n_real = min(3, len(card_options))
         rl_probs = _softmax(rl_logits[:n_real])
         bc_probs = _softmax(bc_logits[:n_real])
 
-        if hero_class in RL_PRIMARY_CLASSES:
-            primary_source = "RL"
-            primary_probs = rl_probs
-            route_label = "RL-v1 主推"
-        elif hero_class == "PALADIN":
+        if len(deck_list) == 0 and has_pkg_cards:
             primary_source = "BC"
             primary_probs = bc_probs
-            route_label = "圣骑→BC 路由"
+            route_label = "首抓传说包→BC-v2"
+        elif len(deck_list) >= 30:
+            primary_source = "BC"
+            primary_probs = bc_probs
+            route_label = "战败重抓→BC-v2"
+        elif hero_class in TOP6_CLASSES:
+            primary_source = "RL"
+            primary_probs = rl_probs
+            route_label = "RL-v2 主推"
         else:
             primary_source = "BC"
             primary_probs = bc_probs
-            route_label = "非Top6→BC参考"
+            route_label = "非Top6→BC-v2参考"
 
         rl_best = int(np.argmax(rl_probs))
         bc_best = int(np.argmax(bc_probs))

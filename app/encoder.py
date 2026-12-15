@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Sequence
 
 import numpy as np
@@ -34,8 +34,9 @@ ALL_ARENA_CLASSES: tuple[str, ...] = (
     "WARRIOR",
 )
 
-MAX_DRAFTED_LEN = 29
+MAX_DRAFTED_LEN = 39
 NUM_CANDIDATES = 3
+MAX_PKG_CARDS = 3
 
 CARD_TYPE_ORDER: tuple[str, ...] = ("MINION", "SPELL", "WEAPON", "LOCATION", "HERO")
 CARD_TYPE_IDX: dict[str, int] = {t: i for i, t in enumerate(CARD_TYPE_ORDER)}
@@ -78,6 +79,22 @@ class EncodedDraftStep:
     cand_block_b: np.ndarray
     cand_inter: np.ndarray
     legal_mask: np.ndarray
+    cand_pkg_card_idx: np.ndarray = field(
+        default_factory=lambda: np.zeros((NUM_CANDIDATES, MAX_PKG_CARDS), dtype=np.int64)
+    )
+    cand_pkg_static: np.ndarray = field(
+        default_factory=lambda: np.zeros(
+            (NUM_CANDIDATES, MAX_PKG_CARDS, BLOCK_A_STATIC_DIM), dtype=np.float32
+        )
+    )
+    cand_pkg_block_b: np.ndarray = field(
+        default_factory=lambda: np.zeros(
+            (NUM_CANDIDATES, MAX_PKG_CARDS, BLOCK_B_DIM), dtype=np.float32
+        )
+    )
+    cand_pkg_mask: np.ndarray = field(
+        default_factory=lambda: np.zeros((NUM_CANDIDATES, MAX_PKG_CARDS), dtype=bool)
+    )
 
 
 class DraftFeatureEncoder:
@@ -175,6 +192,7 @@ class DraftFeatureEncoder:
         drafted_card_ids: Sequence[str],
         candidate_ids: Sequence[str],
         legal_mask: Sequence[bool] | None = None,
+        candidate_pkg_cards: Sequence[Sequence[str]] | None = None,
     ) -> EncodedDraftStep:
         cls = hero_class.upper()
         b_table = self._block_b_tables.get(cls, self._block_b_tables["ALL"])
@@ -309,6 +327,33 @@ class DraftFeatureEncoder:
             cand_block_b[j, 14] = float(pr[j] - mean_pr)
             cand_block_b[j, 15] = float(oc_d[j] - mean_oc)
 
+        cand_pkg_card_idx = np.zeros((NUM_CANDIDATES, MAX_PKG_CARDS), dtype=np.int64)
+        cand_pkg_static = np.zeros(
+            (NUM_CANDIDATES, MAX_PKG_CARDS, BLOCK_A_STATIC_DIM), dtype=np.float32
+        )
+        cand_pkg_block_b = np.zeros(
+            (NUM_CANDIDATES, MAX_PKG_CARDS, BLOCK_B_DIM), dtype=np.float32
+        )
+        cand_pkg_mask = np.zeros((NUM_CANDIDATES, MAX_PKG_CARDS), dtype=bool)
+        if candidate_pkg_cards is not None:
+            for j in range(min(NUM_CANDIDATES, len(candidate_pkg_cards))):
+                pkg_list = candidate_pkg_cards[j]
+                if not pkg_list:
+                    continue
+                slot_k = 0
+                for raw_pcid in pkg_list:
+                    if slot_k >= MAX_PKG_CARDS:
+                        break
+                    pcid = str(raw_pcid or "").strip()
+                    if not pcid:
+                        continue
+                    pidx = self._lookup_card_idx(pcid)
+                    cand_pkg_card_idx[j, slot_k] = pidx
+                    cand_pkg_static[j, slot_k] = self._static_table[pidx]
+                    cand_pkg_block_b[j, slot_k, :BLOCK_B_BASE_DIM] = b_table[pidx]
+                    cand_pkg_mask[j, slot_k] = True
+                    slot_k += 1
+
         if legal_mask is not None:
             lmask = np.asarray(legal_mask, dtype=bool)
         else:
@@ -342,6 +387,10 @@ class DraftFeatureEncoder:
             cand_block_b=cand_block_b,
             cand_inter=cand_inter,
             legal_mask=lmask,
+            cand_pkg_card_idx=cand_pkg_card_idx,
+            cand_pkg_static=cand_pkg_static,
+            cand_pkg_block_b=cand_pkg_block_b,
+            cand_pkg_mask=cand_pkg_mask,
         )
 
 

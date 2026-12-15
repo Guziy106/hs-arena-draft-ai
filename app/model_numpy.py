@@ -153,6 +153,10 @@ class NumpyDraftPolicyNet:
         cand_block_b: np.ndarray,  # [3, 16]
         cand_inter: np.ndarray,  # [3, 16]
         legal_mask: np.ndarray | None = None,  # [3] bool
+        cand_pkg_card_idx: np.ndarray | None = None,  # [3, K]
+        cand_pkg_static: np.ndarray | None = None,  # [3, K, 62]
+        cand_pkg_block_b: np.ndarray | None = None,  # [3, K, 16]
+        cand_pkg_mask: np.ndarray | None = None,  # [3, K] bool
     ) -> tuple[np.ndarray, float]:
         """单步抓牌前向推理，返回 (logits [3], value float)。"""
         role_w = self.w["role_embedding.weight"]
@@ -178,11 +182,34 @@ class NumpyDraftPolicyNet:
         d_b = self._proj_mlp(drafted_block_b, "block_b_proj")
         d_tok = _layer_norm(d_a + d_b + role_w[1:2], tn_w, tn_b)
 
-        # 3. 3 张候选卡 Tokens
+        # 3. 3 张候选卡 Tokens（含 Pick 1 传说首抓包配牌均值池化残差）
         c_a = self._encode_block_a(cand_card_idx, cand_static)
         c_b = self._proj_mlp(cand_block_b, "block_b_proj")
         c_i = self._proj_mlp(cand_inter, "cand_inter_proj")
-        c_tok = _layer_norm(c_a + c_b + c_i + role_w[2:3], tn_w, tn_b)
+        c_sum = c_a + c_b + c_i + role_w[2:3]
+        if (
+            cand_pkg_mask is not None
+            and cand_pkg_card_idx is not None
+            and cand_pkg_static is not None
+            and cand_pkg_block_b is not None
+            and "pkg_extra_proj.weight" in self.w
+        ):
+            p_a = self._encode_block_a(cand_pkg_card_idx, cand_pkg_static)
+            p_tok = p_a + self._proj_mlp(cand_pkg_block_b, "block_b_proj")
+            m = cand_pkg_mask.astype(bool)[..., None].astype(np.float32)
+            denom = np.maximum(m.sum(axis=1), 1.0)
+            pkg_pooled = (p_tok * m).sum(axis=1) / denom
+            has_pkg = cand_pkg_mask.astype(bool).any(axis=-1, keepdims=True).astype(np.float32)
+            c_sum = (
+                c_sum
+                + _linear(
+                    pkg_pooled,
+                    self.w["pkg_extra_proj.weight"],
+                    self.w["pkg_extra_proj.bias"],
+                )
+                * has_pkg
+            )
+        c_tok = _layer_norm(c_sum, tn_w, tn_b)
 
         # 拼接序列：[CLS, drafted_0..L-1, cand_0..2]
         max_l = drafted_card_idx.shape[0]
